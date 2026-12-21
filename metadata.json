@@ -1,0 +1,6 @@
+{
+  "name": "LQBS Digital Guest Book",
+  "description": "Buku Tamu Digital SMP IT Lampung Qur'anic Boarding School dengan sistem QR Code, pencatatan check-in/check-out, notifikasi, dashboard statistik, dan laporan PDF/Excel.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
