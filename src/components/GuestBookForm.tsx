@@ -11,6 +11,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { PublicConfig, VisitReceipt } from '../types.ts';
+import { apiUrl } from '../lib/api.ts';
 import { SchoolLogo } from './SchoolLogo.tsx';
 
 interface GuestBookFormProps {
@@ -166,7 +167,7 @@ export const GuestBookForm: React.FC<GuestBookFormProps> = ({
     setSubmitting(true);
     try {
       const selectedDept = departments.find((d) => String(d.id) === form.departmentId);
-      const res = await fetch('/api/public/visits', {
+      const res = await fetch(apiUrl('/api/public/visits'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

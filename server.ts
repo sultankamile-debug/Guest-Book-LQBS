@@ -5,7 +5,7 @@ import fs from 'fs';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { and, asc, desc, eq, gte, ilike, lte, or, sql } from 'drizzle-orm';
-import { db } from './src/db/index.ts';
+import { db, isDbConfigured } from './src/db/index.ts';
 import {
   applicationSettings,
   auditLogs,
@@ -263,6 +263,29 @@ async function fetchVisitRows(filters: {
 
 const app = express();
 app.set('trust proxy', 1);
+const allowedOrigins = (process.env['ALLOWED_ORIGINS'] ?? '')
+  .split(',')
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const origin = req.headers.origin;
+  if (origin && allowedOrigins.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-LQBS-Session, Accept',
+    );
+  }
+  if (req.method === 'OPTIONS' && req.path.startsWith('/api')) {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
 app.use(express.json({ limit: '5mb' }));
 app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
   if (err && typeof err === 'object' && 'status' in err && (err as { status?: number }).status === 400 && req.path.startsWith('/api')) {
@@ -277,7 +300,22 @@ app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
 // =========================================================================
 
 app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ ok: true });
+  res.json({ ok: true, dbConfigured: isDbConfigured() });
+});
+
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  if (req.path === '/health') {
+    next();
+    return;
+  }
+  if (!isDbConfigured()) {
+    res.status(503).json({
+      error:
+        'Database PostgreSQL belum terhubung pada server ini. Tambahkan DATABASE_URL (atau SQL_HOST, SQL_USER, SQL_PASSWORD, SQL_DB_NAME) di Environment Variables lalu deploy ulang.',
+    });
+    return;
+  }
+  next();
 });
 
 app.get('/api/public/config', async (_req: Request, res: Response) => {
@@ -2046,7 +2084,17 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+export { app };
+export default app;
+
+const isDirectRun =
+  !process.env['VERCEL'] &&
+  typeof process.argv[1] === 'string' &&
+  (process.argv[1].endsWith('server.ts') || process.argv[1].endsWith('server.js'));
+
+if (isDirectRun) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

@@ -49,6 +49,7 @@ import {
   setMemorySessionToken,
   signInWithGoogle,
 } from '../lib/firebase.ts';
+import { apiUrl } from '../lib/api.ts';
 import {
   formatJakartaTime,
   formatRoleLabel,
@@ -142,8 +143,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       url: string,
       body: Record<string, unknown>,
     ): Promise<{ resp: Response; data: Record<string, unknown> | null; isJson: boolean }> => {
+      const resolvedUrl =
+        url.startsWith('http://') || url.startsWith('https://') ? url : apiUrl(url);
       const attempt = async () =>
-        fetch(url, {
+        fetch(resolvedUrl, {
           method: 'POST',
           credentials: 'same-origin',
           headers: {
@@ -175,7 +178,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const checkAuthStatus = useCallback(async () => {
     try {
-      const resp = await fetch('/api/auth/status', {
+      const resp = await fetch(apiUrl('/api/auth/status'), {
         credentials: 'same-origin',
         headers: { Accept: 'application/json' },
       });
@@ -246,7 +249,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           if (!options?.silentIfMissing || resp.status !== 401) {
             setAuthError(
               serverMsg ||
-                `Login Google ditolak oleh server (kode ${resp.status}). Gunakan email yang terdaftar atau login dengan Username & Kata Sandi.`,
+                (resp.status === 404 && !isJson
+                  ? 'Endpoint login (/api) tidak ditemukan di hosting ini (404). Pastikan konfigurasi Vercel (vercel.json & database) sudah di-deploy ulang.'
+                  : `Login Google ditolak oleh server (kode ${resp.status}). Gunakan email yang terdaftar atau login dengan Username & Kata Sandi.`),
             );
           }
           return false;
@@ -328,7 +333,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           serverMsg ||
             (isJson
               ? 'Username/email atau kata sandi salah.'
-              : `Server belum merespons dengan benar (kode ${resp.status}). Silakan coba klik Masuk sekali lagi.`),
+              : resp.status === 404
+                ? 'Endpoint login (/api) tidak ditemukan di hosting ini (404). Pastikan vercel.json dan variabel database sudah terpasang di Vercel.'
+                : `Server belum merespons dengan benar (kode ${resp.status}). Silakan coba klik Masuk sekali lagi.`),
         );
         return;
       }

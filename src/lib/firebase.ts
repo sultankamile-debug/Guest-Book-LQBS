@@ -1,6 +1,7 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { apiUrl } from './api.ts';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -59,7 +60,7 @@ export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
 export async function logOut() {
   if (memorySessionToken) {
     try {
-      await fetch('/api/auth/logout', {
+      await fetch(apiUrl('/api/auth/logout'), {
         method: 'POST',
         credentials: 'same-origin',
         headers: {
@@ -105,5 +106,7 @@ export async function authFetch(
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  return fetch(input, { credentials: 'same-origin', ...init, headers });
+  const resolvedUrl =
+    input.startsWith('http://') || input.startsWith('https://') ? input : apiUrl(input);
+  return fetch(resolvedUrl, { credentials: 'same-origin', ...init, headers });
 }

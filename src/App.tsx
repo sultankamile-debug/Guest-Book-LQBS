@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { PublicConfig, VisitReceipt } from './types.ts';
+import { apiUrl } from './lib/api.ts';
 import { LandingPage } from './components/LandingPage.tsx';
 import { GuestBookForm } from './components/GuestBookForm.tsx';
 import { VisitReceiptView } from './components/VisitReceiptView.tsx';
@@ -18,7 +19,7 @@ export default function App() {
 
   const fetchPublicConfig = useCallback(async () => {
     try {
-      const resp = await fetch('/api/public/config');
+      const resp = await fetch(apiUrl('/api/public/config'));
       if (resp.ok) {
         const data = (await resp.json()) as PublicConfig;
         setConfig(data);
@@ -32,7 +33,7 @@ export default function App() {
     setReceiptLoading(true);
     setReceiptError('');
     try {
-      const resp = await fetch(`/api/public/visits/receipt/${encodeURIComponent(token)}`);
+      const resp = await fetch(apiUrl(`/api/public/visits/receipt/${encodeURIComponent(token)}`));
       const data = await resp.json();
       if (!resp.ok) {
         setReceiptError(data.error || 'Bukti kunjungan tidak ditemukan.');
@@ -54,12 +55,18 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     const receiptParam = params.get('receipt');
     const viewParam = params.get('view');
+    const pathName = window.location.pathname.replace(/\/+$/, '').toLowerCase();
 
     if (receiptParam) {
       void loadReceiptByToken(receiptParam);
-    } else if (viewParam === 'form') {
+    } else if (viewParam === 'form' || pathName === '/form' || pathName === '/buku-tamu') {
       setView('form');
-    } else if (viewParam === 'admin') {
+    } else if (
+      viewParam === 'admin' ||
+      pathName === '/admin' ||
+      pathName === '/panel-admin' ||
+      pathName === '/login'
+    ) {
       setView('admin');
     }
   }, [fetchPublicConfig, loadReceiptByToken]);
