@@ -3,6 +3,7 @@
   "appId": "1:280313524571:web:08d8629fe87e3a55f72a7e",
   "apiKey": "AIzaSyCBCI8Y35DO2ENW_szqu7e-PpYsYmH9umg",
   "authDomain": "neon-perception-3lvvl.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-lqbsdigitalguest-f48091df-ce3c-4c20-b567-ab75d41e00cf",
   "storageBucket": "neon-perception-3lvvl.firebasestorage.app",
   "messagingSenderId": "280313524571",
   "measurementId": "",

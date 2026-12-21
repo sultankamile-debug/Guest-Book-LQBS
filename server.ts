@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
@@ -261,6 +261,13 @@ async function fetchVisitRows(filters: {
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '5mb' }));
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (err && typeof err === 'object' && 'status' in err && (err as { status?: number }).status === 400 && req.path.startsWith('/api')) {
+    res.status(400).json({ error: 'Format data permintaan tidak valid.' });
+    return;
+  }
+  next(err);
+});
 
 // =========================================================================
 // PUBLIC API ROUTES (No authentication required; no other guests' PII leaked)
@@ -649,20 +656,55 @@ app.get('/api/public/visits/receipt/:token', async (req: Request, res: Response)
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 jam
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
-function checkLoginRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const entry = loginAttempts.get(ip);
-  if (!entry || now > entry.resetAt) {
-    loginAttempts.set(ip, { count: 1, resetAt: now + 5 * 60_000 });
-    return true;
+function pruneLoginAttempts(now: number) {
+  if (loginAttempts.size < 200) return;
+  for (const [key, entry] of loginAttempts.entries()) {
+    if (now > entry.resetAt) loginAttempts.delete(key);
   }
-  if (entry.count >= 10) return false;
-  entry.count += 1;
-  return true;
 }
 
-function clearLoginRateLimit(ip: string) {
-  loginAttempts.delete(ip);
+function isLoginRateLimited(key: string): boolean {
+  const now = Date.now();
+  const entry = loginAttempts.get(key);
+  if (!entry || now > entry.resetAt) {
+    if (entry) loginAttempts.delete(key);
+    return false;
+  }
+  return entry.count >= 10;
+}
+
+function recordFailedLoginAttempt(key: string) {
+  const now = Date.now();
+  pruneLoginAttempts(now);
+  const entry = loginAttempts.get(key);
+  if (!entry || now > entry.resetAt) {
+    loginAttempts.set(key, { count: 1, resetAt: now + 5 * 60_000 });
+    return;
+  }
+  entry.count += 1;
+}
+
+function clearLoginRateLimit(key: string) {
+  loginAttempts.delete(key);
+}
+
+function isTransientDbError(error: unknown): boolean {
+  const code =
+    error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : '';
+  const msg = error instanceof Error ? error.message.toLowerCase() : '';
+  return (
+    code === 'ECONNREFUSED' ||
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === '57P01' ||
+    code === '57P03' ||
+    code === '08006' ||
+    code === '08001' ||
+    msg.includes('timeout') ||
+    msg.includes('connection terminated')
+  );
 }
 
 async function createDbSession(userId: number): Promise<string> {
@@ -805,13 +847,6 @@ app.post('/api/auth/bootstrap', async (req: Request, res: Response) => {
 app.post('/api/auth/login', async (req: Request, res: Response) => {
   try {
     const ip = req.ip || 'unknown';
-    if (!checkLoginRateLimit(ip)) {
-      res.status(429).json({
-        error: 'Terlalu banyak percobaan login gagal. Silakan tunggu 5 menit.',
-      });
-      return;
-    }
-
     const identifier = cleanStr(req.body?.identifier, 160).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!identifier || !password) {
@@ -819,13 +854,27 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       return;
     }
 
+    const rateKey = `${ip}:${identifier}`;
+    if (isLoginRateLimited(rateKey)) {
+      res.status(429).json({
+        error: 'Terlalu banyak percobaan login gagal. Silakan tunggu 5 menit.',
+      });
+      return;
+    }
+
     const rows = await db
       .select()
       .from(users)
-      .where(or(ilike(users.username, identifier), ilike(users.email, identifier)))
+      .where(
+        or(
+          sql`lower(${users.username}) = ${identifier}`,
+          sql`lower(${users.email}) = ${identifier}`,
+        ),
+      )
       .limit(1);
 
     if (rows.length === 0 || !verifyPassword(password, rows[0].passwordHash)) {
+      recordFailedLoginAttempt(rateKey);
       res.status(401).json({ error: 'Username/email atau kata sandi salah.' });
       return;
     }
@@ -836,7 +885,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       return;
     }
 
-    clearLoginRateLimit(ip);
+    clearLoginRateLimit(rateKey);
     const [updated] = await db
       .update(users)
       .set({ lastLoginAt: new Date(), updatedAt: new Date() })
@@ -856,6 +905,12 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     res.json({ token, user: sanitizeUser(updated) });
   } catch (error) {
     console.error('Password login failed:', error);
+    if (isTransientDbError(error)) {
+      res.status(503).json({
+        error: 'Database sedang bersiap dari mode siaga. Silakan klik Masuk sekali lagi dalam beberapa detik.',
+      });
+      return;
+    }
     res.status(500).json({ error: 'Terjadi kesalahan saat proses login.' });
   }
 });
@@ -1879,6 +1934,22 @@ app.get(
     }
   },
 );
+
+// Ensure unknown /api/* requests and uncaught API errors always return JSON instead of HTML
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
+});
+
+app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('Unhandled API error:', err);
+  if (isTransientDbError(err)) {
+    res.status(503).json({
+      error: 'Database sedang bersiap dari mode siaga. Silakan coba kembali beberapa detik lagi.',
+    });
+    return;
+  }
+  res.status(500).json({ error: 'Terjadi kesalahan internal pada server.' });
+});
 
 // =========================================================================
 // VITE DEV MIDDLEWARE / STATIC PRODUCTION SERVING

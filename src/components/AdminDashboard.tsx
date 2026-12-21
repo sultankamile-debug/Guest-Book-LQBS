@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -42,6 +42,7 @@ import type {
 import {
   auth,
   authFetch,
+  getFirebaseAuthErrorMessage,
   getMemorySessionToken,
   logOut,
   setMemorySessionToken,
@@ -77,8 +78,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [authReady, setAuthReady] = useState(false);
   const [hasPasswordAdmin, setHasPasswordAdmin] = useState<boolean | null>(null);
   const [signingIn, setSigningIn] = useState(false);
+  const [signingInGoogle, setSigningInGoogle] = useState(false);
   const [authError, setAuthError] = useState('');
   const [currentUser, setCurrentUser] = useState<AppUser | null>(null);
+  const googleLoginInProgressRef = useRef(false);
 
   // Username/Password login form state
   const [identifier, setIdentifier] = useState('');
@@ -106,12 +109,60 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [notifOpen, setNotifOpen] = useState(false);
 
+  const readJsonSafe = async (
+    resp: Response,
+  ): Promise<{ data: Record<string, unknown> | null; isJson: boolean }> => {
+    const raw = await resp.text();
+    if (!raw) return { data: null, isJson: false };
+    try {
+      return { data: JSON.parse(raw) as Record<string, unknown>, isJson: true };
+    } catch {
+      return { data: null, isJson: false };
+    }
+  };
+
+  const fetchJsonWithRetry = async (
+    url: string,
+    body: Record<string, unknown>,
+  ): Promise<{ resp: Response; data: Record<string, unknown> | null; isJson: boolean }> => {
+    const attempt = async () =>
+      fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+
+    let resp: Response;
+    try {
+      resp = await attempt();
+    } catch {
+      // Wait briefly and retry once for transient cold-start or network hiccups
+      await new Promise((resolve) => window.setTimeout(resolve, 1200));
+      resp = await attempt();
+    }
+
+    if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
+      await new Promise((resolve) => window.setTimeout(resolve, 1200));
+      resp = await attempt();
+    }
+
+    const parsed = await readJsonSafe(resp);
+    return { resp, ...parsed };
+  };
+
   const checkAuthStatus = useCallback(async () => {
     try {
-      const resp = await fetch('/api/auth/status');
+      const resp = await fetch('/api/auth/status', {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
       if (resp.ok) {
-        const data = await resp.json();
-        setHasPasswordAdmin(Boolean(data.hasPasswordAdmin));
+        const { data, isJson } = await readJsonSafe(resp);
+        setHasPasswordAdmin(isJson && data ? Boolean(data.hasPasswordAdmin) : true);
       } else {
         setHasPasswordAdmin(true);
       }
@@ -120,19 +171,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }, []);
 
-  const loadMe = useCallback(async () => {
+  const loadMe = useCallback(async (options?: { forceFirebase?: boolean; silentIfMissing?: boolean }) => {
     try {
-      const resp = await authFetch('/api/auth/me');
-      const data = await resp.json();
+      const resp = await authFetch('/api/auth/me', {}, { forceFirebase: options?.forceFirebase });
+      const { data, isJson } = await readJsonSafe(resp);
       if (!resp.ok) {
+        if (resp.status === 401) {
+          setMemorySessionToken(null);
+        }
         setCurrentUser(null);
-        setAuthError(data.error || 'Akun tidak diizinkan mengakses panel admin.');
-        return;
+        const serverMsg = isJson && typeof data?.error === 'string' ? data.error : '';
+        if (!options?.silentIfMissing || resp.status !== 401) {
+          setAuthError(
+            serverMsg ||
+              (isJson
+                ? 'Akun tidak diizinkan mengakses panel admin.'
+                : `Server mengembalikan respons tidak valid (kode ${resp.status}). Silakan coba beberapa saat lagi.`),
+          );
+        }
+        return false;
+      }
+      if (!isJson || !data?.user) {
+        setCurrentUser(null);
+        setAuthError(
+          'Respons server tidak dapat dibaca. Pastikan halaman dimuat dari server aplikasi LQBS, lalu coba kembali.',
+        );
+        return false;
       }
       setCurrentUser(data.user as AppUser);
       setAuthError('');
-    } catch {
+      return true;
+    } catch (err) {
       setCurrentUser(null);
+      if (!options?.silentIfMissing) {
+        const detail = err instanceof Error && err.message ? err.message : '';
+        setAuthError(
+          detail && detail.includes('Silakan masuk')
+            ? detail
+            : 'Tidak dapat memverifikasi sesi ke server. Periksa koneksi Anda lalu coba kembali.',
+        );
+      }
+      return false;
     }
   }, []);
 
@@ -140,8 +219,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       const resp = await authFetch('/api/admin/dashboard');
       if (resp.ok) {
-        const data = (await resp.json()) as DashboardData;
-        setDashboard(data);
+        const { data, isJson } = await readJsonSafe(resp);
+        if (isJson && data) {
+          setDashboard(data as unknown as DashboardData);
+        }
       }
     } catch {
       // Ignore silent poll errors
@@ -151,10 +232,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     void checkAuthStatus();
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (googleLoginInProgressRef.current) {
+        setAuthReady(true);
+        return;
+      }
       if (getMemorySessionToken()) {
-        await loadMe();
+        await loadMe({ silentIfMissing: true });
       } else if (fbUser) {
-        await loadMe();
+        await loadMe({ silentIfMissing: true });
       } else {
         setCurrentUser(null);
       }
@@ -175,22 +260,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setSigningIn(true);
     setAuthError('');
     try {
-      const resp = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: identifier.trim(), password }),
+      const { resp, data, isJson } = await fetchJsonWithRetry('/api/auth/login', {
+        identifier: identifier.trim(),
+        password,
       });
-      const data = await resp.json();
       if (!resp.ok) {
-        setAuthError(data.error || 'Username/email atau kata sandi salah.');
+        const serverMsg = isJson && typeof data?.error === 'string' ? data.error : '';
+        setAuthError(
+          serverMsg ||
+            (isJson
+              ? 'Username/email atau kata sandi salah.'
+              : `Server belum merespons dengan benar (kode ${resp.status}). Silakan coba klik Masuk sekali lagi.`),
+        );
         return;
       }
-      setMemorySessionToken(data.token as string);
+      if (!isJson || typeof data?.token !== 'string' || !data.user) {
+        setAuthError(
+          'Server tidak mengirim data sesi yang valid. Pastikan aplikasi dibuka melalui server aktif lalu coba kembali.',
+        );
+        return;
+      }
+      setMemorySessionToken(data.token);
       setCurrentUser(data.user as AppUser);
       setPassword('');
       setAuthError('');
     } catch {
-      setAuthError('Gagal terhubung ke server. Silakan coba kembali.');
+      setAuthError(
+        'Gagal terhubung ke server (jaringan terputus atau server sedang bersiap). Tunggu beberapa detik lalu klik Masuk kembali.',
+      );
     } finally {
       setSigningIn(false);
     }
@@ -209,46 +306,53 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     setSigningIn(true);
     try {
-      const resp = await fetch('/api/auth/bootstrap', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: setupForm.name.trim(),
-          username: setupForm.username.trim(),
-          email: setupForm.email.trim(),
-          password: setupForm.password,
-        }),
+      const { resp, data, isJson } = await fetchJsonWithRetry('/api/auth/bootstrap', {
+        name: setupForm.name.trim(),
+        username: setupForm.username.trim(),
+        email: setupForm.email.trim(),
+        password: setupForm.password,
       });
-      const data = await resp.json();
       if (!resp.ok) {
-        setAuthError(data.error || 'Gagal mengaktifkan kata sandi Super Admin.');
+        const serverMsg = isJson && typeof data?.error === 'string' ? data.error : '';
+        setAuthError(
+          serverMsg ||
+            (isJson
+              ? 'Gagal mengaktifkan kata sandi Super Admin.'
+              : `Server belum merespons dengan benar (kode ${resp.status}).`),
+        );
         if (resp.status === 403) setHasPasswordAdmin(true);
         return;
       }
-      setMemorySessionToken(data.token as string);
+      if (!isJson || typeof data?.token !== 'string' || !data.user) {
+        setAuthError('Respons server tidak valid saat menyimpan akun Super Admin.');
+        return;
+      }
+      setMemorySessionToken(data.token);
       setCurrentUser(data.user as AppUser);
       setHasPasswordAdmin(true);
       setSetupForm((prev) => ({ ...prev, password: '', confirmPassword: '' }));
     } catch {
-      setAuthError('Gagal terhubung ke server.');
+      setAuthError('Gagal terhubung ke server. Periksa koneksi Anda lalu coba kembali.');
     } finally {
       setSigningIn(false);
     }
   };
 
   const handleGoogleLogin = async () => {
+    googleLoginInProgressRef.current = true;
     setSigningIn(true);
+    setSigningInGoogle(true);
     setAuthError('');
+    setMemorySessionToken(null);
     try {
       await signInWithGoogle();
-      await loadMe();
+      await loadMe({ forceFirebase: true });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (!msg.includes('popup-closed')) {
-        setAuthError('Login Google dibatalkan atau gagal. Silakan coba kembali.');
-      }
+      setAuthError(getFirebaseAuthErrorMessage(err));
     } finally {
+      googleLoginInProgressRef.current = false;
       setSigningIn(false);
+      setSigningInGoogle(false);
     }
   };
 
@@ -412,7 +516,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   autoComplete="username"
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder="superadmin / kepsek / petugastu"
+                  placeholder="superadmin / kepseklqbs / petugastu"
                   className={authInputClass}
                 />
               </label>
@@ -462,7 +566,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             className="inline-flex min-h-[44px] w-full items-center justify-center gap-2.5 rounded-xl border border-[#CBD5CE] bg-white px-5 py-2.5 text-sm font-medium text-[#16231F] transition-colors hover:bg-[#F5F8F6] disabled:opacity-60 cursor-pointer"
           >
             <ShieldCheck className="h-4 w-4 text-[#0B3F30]" aria-hidden="true" />
-            <span>Masuk dengan Akun Google Terdaftar</span>
+            <span>
+              {signingInGoogle
+                ? 'Membuka login Google...'
+                : 'Masuk dengan Akun Google Terdaftar'}
+            </span>
           </button>
 
           <div className="mt-5 text-center">
