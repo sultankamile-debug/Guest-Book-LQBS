@@ -46,7 +46,7 @@ export function sanitizeUser(row: typeof users.$inferSelect): AppUser {
   };
 }
 
-async function syncAndResolveGoogleUser(decoded: DecodedIdToken): Promise<AppUser | null> {
+export async function syncAndResolveGoogleUser(decoded: DecodedIdToken): Promise<AppUser | null> {
   const email = (decoded.email ?? '').trim().toLowerCase();
   if (!email) return null;
 
@@ -56,8 +56,12 @@ async function syncAndResolveGoogleUser(decoded: DecodedIdToken): Promise<AppUse
     return sanitizeUser(byUid[0]);
   }
 
-  // 2. Check by pre-invited email
-  const byEmail = await db.select().from(users).where(eq(users.email, email)).limit(1);
+  // 2. Check by pre-invited email (case-insensitive)
+  const byEmail = await db
+    .select()
+    .from(users)
+    .where(sql`lower(${users.email}) = ${email}`)
+    .limit(1);
   if (byEmail.length > 0) {
     const existing = byEmail[0];
     const [updated] = await db
@@ -103,25 +107,31 @@ async function syncAndResolveGoogleUser(decoded: DecodedIdToken): Promise<AppUse
   return null;
 }
 
+export function extractAuthToken(req: Request): string {
+  const customHeader = req.headers['x-lqbs-session'];
+  if (typeof customHeader === 'string' && customHeader.trim()) {
+    return customHeader.trim();
+  }
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.slice('Bearer '.length).trim();
+  }
+  return '';
+}
+
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  const token = extractAuthToken(req);
+  if (!token) {
     res.status(401).json({ error: 'Akses ditolak: Silakan login terlebih dahulu.' });
     return;
   }
 
-  const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) {
-    res.status(401).json({ error: 'Akses ditolak: Token autentikasi kosong.' });
-    return;
-  }
-
   try {
-    // Path 1: Custom username/password opaque session token
+    // Path 1: Custom opaque session token (used by both password login and exchanged Google login)
     if (token.startsWith('lqbs_')) {
       const tokenHash = hashSessionToken(token);
       const rows = await db
@@ -147,14 +157,16 @@ export const requireAuth = async (
       return;
     }
 
-    // Path 2: Firebase Auth Google ID token
+    // Path 2: Firebase Auth Google ID token (fallback compatibility)
     const decoded = await adminAuth.verifyIdToken(token);
     req.firebaseUser = decoded;
     const appUser = await syncAndResolveGoogleUser(decoded);
     if (!appUser) {
+      const attemptedEmail = (decoded.email ?? '').trim().toLowerCase();
       res.status(403).json({
-        error:
-          'Akun Google Anda belum terdaftar sebagai petugas/admin LQBS. Hubungi Super Admin untuk menambahkan email Anda.',
+        error: attemptedEmail
+          ? `Akun Google (${attemptedEmail}) belum terdaftar sebagai petugas/admin LQBS. Hubungi Super Admin untuk menambahkan email Anda.`
+          : 'Akun Google tidak memiliki alamat email yang valid. Silakan gunakan akun lain.',
       });
       return;
     }

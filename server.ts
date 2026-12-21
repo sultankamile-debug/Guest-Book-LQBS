@@ -19,12 +19,15 @@ import {
   visitPurposes,
 } from './src/db/schema.ts';
 import {
+  extractAuthToken,
   requireAuth,
   requireRole,
   sanitizeUser,
+  syncAndResolveGoogleUser,
   type AuthRequest,
   type AppRole,
 } from './src/middleware/auth.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
   createSessionToken,
   hashPassword,
@@ -915,16 +918,78 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   }
 });
 
+// Exchange a Firebase Google ID token (sent in JSON body, avoiding proxy JWT header interception)
+// for an opaque lqbs_ session token stored in PostgreSQL user_sessions.
+app.post('/api/auth/google', async (req: Request, res: Response) => {
+  try {
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    if (!idToken) {
+      res.status(400).json({ error: 'Token login Google tidak ditemukan. Silakan coba kembali.' });
+      return;
+    }
+
+    let decoded;
+    try {
+      decoded = await adminAuth.verifyIdToken(idToken);
+    } catch (verifyErr) {
+      console.error('Google ID token verification failed:', verifyErr);
+      res.status(401).json({
+        error: 'Token login Google tidak valid atau telah kedaluwarsa. Silakan coba login Google kembali.',
+      });
+      return;
+    }
+
+    const appUser = await syncAndResolveGoogleUser(decoded);
+    if (!appUser) {
+      const attemptedEmail = (decoded.email ?? '').trim().toLowerCase();
+      res.status(403).json({
+        error: attemptedEmail
+          ? `Akun Google (${attemptedEmail}) belum terdaftar sebagai petugas/admin LQBS. Gunakan email yang terdaftar atau hubungi Super Admin.`
+          : 'Akun Google tidak memiliki alamat email yang valid. Silakan gunakan akun lain.',
+      });
+      return;
+    }
+    if (!appUser.isActive) {
+      res.status(403).json({ error: 'Akun Anda sedang dinonaktifkan. Hubungi Super Admin.' });
+      return;
+    }
+
+    const [updated] = await db
+      .update(users)
+      .set({ lastLoginAt: new Date(), updatedAt: new Date() })
+      .where(eq(users.id, appUser.id))
+      .returning();
+
+    const token = await createDbSession(updated.id);
+    await logAudit({
+      userId: updated.id,
+      userEmail: updated.email,
+      action: 'LOGIN_GOOGLE',
+      entityType: 'users',
+      entityId: updated.id,
+      details: `Login Google berhasil (${updated.role})`,
+    });
+
+    res.json({ token, user: sanitizeUser(updated) });
+  } catch (error) {
+    console.error('Google login exchange failed:', error);
+    if (isTransientDbError(error)) {
+      res.status(503).json({
+        error: 'Database sedang bersiap dari mode siaga. Silakan klik Masuk Google sekali lagi.',
+      });
+      return;
+    }
+    res.status(500).json({ error: 'Terjadi kesalahan server saat memproses login Google.' });
+  }
+});
+
 app.post('/api/auth/logout', async (req: Request, res: Response) => {
   try {
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.slice('Bearer '.length).trim();
-      if (token.startsWith('lqbs_')) {
-        await db
-          .delete(userSessions)
-          .where(eq(userSessions.tokenHash, hashSessionToken(token)));
-      }
+    const token = extractAuthToken(req);
+    if (token.startsWith('lqbs_')) {
+      await db
+        .delete(userSessions)
+        .where(eq(userSessions.tokenHash, hashSessionToken(token)));
     }
     res.json({ ok: true });
   } catch (error) {

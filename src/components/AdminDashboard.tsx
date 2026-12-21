@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { User as FirebaseUser } from 'firebase/auth';
 import {
   Bar,
   BarChart,
@@ -109,6 +110,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [notifOpen, setNotifOpen] = useState(false);
 
+  const extractServerError = (data: Record<string, unknown> | null): string => {
+    if (!data) return '';
+    if (typeof data.error === 'string') return data.error;
+    if (
+      data.error &&
+      typeof data.error === 'object' &&
+      'message' in data.error &&
+      typeof (data.error as { message?: unknown }).message === 'string'
+    ) {
+      return (data.error as { message: string }).message;
+    }
+    if (typeof data.message === 'string') return data.message;
+    return '';
+  };
+
   const readJsonSafe = async (
     resp: Response,
   ): Promise<{ data: Record<string, unknown> | null; isJson: boolean }> => {
@@ -121,38 +137,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const fetchJsonWithRetry = async (
-    url: string,
-    body: Record<string, unknown>,
-  ): Promise<{ resp: Response; data: Record<string, unknown> | null; isJson: boolean }> => {
-    const attempt = async () =>
-      fetch(url, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify(body),
-      });
+  const fetchJsonWithRetry = useCallback(
+    async (
+      url: string,
+      body: Record<string, unknown>,
+    ): Promise<{ resp: Response; data: Record<string, unknown> | null; isJson: boolean }> => {
+      const attempt = async () =>
+        fetch(url, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
 
-    let resp: Response;
-    try {
-      resp = await attempt();
-    } catch {
-      // Wait briefly and retry once for transient cold-start or network hiccups
-      await new Promise((resolve) => window.setTimeout(resolve, 1200));
-      resp = await attempt();
-    }
+      let resp: Response;
+      try {
+        resp = await attempt();
+      } catch {
+        // Wait briefly and retry once for transient cold-start or network hiccups
+        await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        resp = await attempt();
+      }
 
-    if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
-      await new Promise((resolve) => window.setTimeout(resolve, 1200));
-      resp = await attempt();
-    }
+      if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        resp = await attempt();
+      }
 
-    const parsed = await readJsonSafe(resp);
-    return { resp, ...parsed };
-  };
+      const parsed = await readJsonSafe(resp);
+      return { resp, ...parsed };
+    },
+    [],
+  );
 
   const checkAuthStatus = useCallback(async () => {
     try {
@@ -180,12 +199,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           setMemorySessionToken(null);
         }
         setCurrentUser(null);
-        const serverMsg = isJson && typeof data?.error === 'string' ? data.error : '';
+        const serverMsg = isJson ? extractServerError(data) : '';
         if (!options?.silentIfMissing || resp.status !== 401) {
           setAuthError(
             serverMsg ||
               (isJson
-                ? 'Akun tidak diizinkan mengakses panel admin.'
+                ? `Gagal memverifikasi akun (kode ${resp.status}). Silakan coba login dengan Username & Kata Sandi.`
                 : `Server mengembalikan respons tidak valid (kode ${resp.status}). Silakan coba beberapa saat lagi.`),
           );
         }
@@ -215,6 +234,45 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }, []);
 
+  const exchangeGoogleSession = useCallback(
+    async (fbUser: FirebaseUser, options?: { forceRefresh?: boolean; silentIfMissing?: boolean }) => {
+      try {
+        const idToken = await fbUser.getIdToken(Boolean(options?.forceRefresh));
+        const { resp, data, isJson } = await fetchJsonWithRetry('/api/auth/google', { idToken });
+        if (!resp.ok) {
+          setMemorySessionToken(null);
+          setCurrentUser(null);
+          const serverMsg = isJson ? extractServerError(data) : '';
+          if (!options?.silentIfMissing || resp.status !== 401) {
+            setAuthError(
+              serverMsg ||
+                `Login Google ditolak oleh server (kode ${resp.status}). Gunakan email yang terdaftar atau login dengan Username & Kata Sandi.`,
+            );
+          }
+          return false;
+        }
+        if (!isJson || typeof data?.token !== 'string' || !data.user) {
+          setCurrentUser(null);
+          setAuthError('Respons server tidak valid saat memproses login Google.');
+          return false;
+        }
+        setMemorySessionToken(data.token);
+        setCurrentUser(data.user as AppUser);
+        setAuthError('');
+        return true;
+      } catch {
+        setCurrentUser(null);
+        if (!options?.silentIfMissing) {
+          setAuthError(
+            'Gagal terhubung ke server saat memverifikasi akun Google. Silakan coba kembali.',
+          );
+        }
+        return false;
+      }
+    },
+    [fetchJsonWithRetry],
+  );
+
   const loadDashboard = useCallback(async () => {
     try {
       const resp = await authFetch('/api/admin/dashboard');
@@ -239,14 +297,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (getMemorySessionToken()) {
         await loadMe({ silentIfMissing: true });
       } else if (fbUser) {
-        await loadMe({ silentIfMissing: true });
+        await exchangeGoogleSession(fbUser, { silentIfMissing: true });
       } else {
         setCurrentUser(null);
       }
       setAuthReady(true);
     });
     return () => unsub();
-  }, [checkAuthStatus, loadMe]);
+  }, [checkAuthStatus, exchangeGoogleSession, loadMe]);
 
   useEffect(() => {
     if (!currentUser) return;
@@ -265,7 +323,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         password,
       });
       if (!resp.ok) {
-        const serverMsg = isJson && typeof data?.error === 'string' ? data.error : '';
+        const serverMsg = isJson ? extractServerError(data) : '';
         setAuthError(
           serverMsg ||
             (isJson
@@ -313,7 +371,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         password: setupForm.password,
       });
       if (!resp.ok) {
-        const serverMsg = isJson && typeof data?.error === 'string' ? data.error : '';
+        const serverMsg = isJson ? extractServerError(data) : '';
         setAuthError(
           serverMsg ||
             (isJson
@@ -345,8 +403,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setAuthError('');
     setMemorySessionToken(null);
     try {
-      await signInWithGoogle();
-      await loadMe({ forceFirebase: true });
+      const credential = await signInWithGoogle();
+      await exchangeGoogleSession(credential.user, { forceRefresh: true });
     } catch (err) {
       setAuthError(getFirebaseAuthErrorMessage(err));
     } finally {

@@ -61,7 +61,11 @@ export async function logOut() {
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${memorySessionToken}` },
+        credentials: 'same-origin',
+        headers: {
+          Authorization: `Bearer ${memorySessionToken}`,
+          'X-LQBS-Session': memorySessionToken,
+        },
       });
     } catch {
       // Ignore network errors during logout
@@ -87,6 +91,7 @@ export async function authFetch(
 
   if (!options?.forceFirebase && memorySessionToken) {
     headers.set('Authorization', `Bearer ${memorySessionToken}`);
+    headers.set('X-LQBS-Session', memorySessionToken);
   } else {
     await auth.authStateReady();
     const user = auth.currentUser;
